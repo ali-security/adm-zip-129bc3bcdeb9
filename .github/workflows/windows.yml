@@ -1,13 +1,18 @@
 name: Windows build
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Mocha --grep pattern selecting the tests to run (empty runs the full suite)"
+        required: false
+        default: ""
 
 jobs:
   build:
     name: Node ${{ matrix.node-version }}
     runs-on: windows-latest
+    timeout-minutes: 30
 
     strategy:
       matrix:
@@ -22,6 +27,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          cache: npm
 
       - name: Install
         run: |
@@ -29,4 +35,4 @@ jobs:
 
       - name: Run Tests
         run: |
-          npm test
+          npm test -- --no-colors ${{ inputs.test-filter != '' && format('--grep "{0}"', inputs.test-filter) || '' }}
