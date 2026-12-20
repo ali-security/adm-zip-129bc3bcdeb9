@@ -185,3 +185,116 @@ describe("async inflate stream errors - CVE-2026-39244 / GHSA-8238-w5pm-2374", (
         });
     });
 });
+
+// Regression test for GHSA-c6fg-446q-cg94: the synchronous inflater is bounded by
+// zlib's maxOutputLength, but the streaming inflater behind getDataAsync() (and
+// every async reader built on it) ignores that option, so a tiny archive whose
+// header declares a 1-byte entry could still be inflated without limit. A declared
+// size of 0 must not disable the cap either (GHSA-rcw4-f5rp-g42v).
+describe("async decompression bomb (declared size bypass) - GHSA-c6fg-446q-cg94", function () {
+    this.timeout(30000);
+
+    const os = require("os");
+    const pth = require("path");
+    const fs = require("fs");
+    const zlib = require("zlib");
+    const rimraf = require("rimraf");
+    const nodeMajor = +process.versions.node.split(".")[0];
+
+    const REAL_SIZE = 16 * 1024 * 1024; // highly compressible payload, far larger than declared
+    let archive;
+
+    before(() => {
+        const zip = new Zip();
+        zip.addFile("bomb.bin", Buffer.alloc(REAL_SIZE, 0x41));
+        archive = zip.toBuffer();
+    });
+
+    // PoC shape from the advisory: an archive written by adm-zip itself whose declared
+    // uncompressed size is patched in both the local (offset 22) and central (offset 24)
+    // headers. The crc stays valid for the real payload, so only a size cap rejects it.
+    const bomb = (declaredSize) => {
+        const buf = Buffer.from(archive);
+        const cenOffset = buf.readUInt32LE(buf.length - 22 + 16); // END header: offset of first CEN
+        buf.writeUInt32LE(declaredSize, 22);
+        buf.writeUInt32LE(declaredSize, cenOffset + 24);
+        return new Zip(buf);
+    };
+
+    // asserts the async read was refused for exceeding the declared size and returned no data
+    const expectCapped = (done) => (data, err) => {
+        try {
+            expect(err, "async inflate must enforce the declared size").to.be.an("error");
+            expect(err.message).to.match(/exceeds the declared uncompressed size/);
+            expect(data.length).to.equal(0);
+            done();
+        } catch (e) {
+            done(e);
+        }
+    };
+
+    it("getDataAsync rejects an entry that inflates past its declared size", (done) => {
+        bomb(1).getEntries()[0].getDataAsync(expectCapped(done));
+    });
+
+    it("getDataAsync rejects a bomb that declares an uncompressed size of 0", (done) => {
+        bomb(0).getEntries()[0].getDataAsync(expectCapped(done));
+    });
+
+    it("readFileAsync rejects an entry that inflates past its declared size", (done) => {
+        bomb(1).readFileAsync("bomb.bin", expectCapped(done));
+    });
+
+    it("readAsTextAsync rejects an entry that inflates past its declared size", (done) => {
+        bomb(1).readAsTextAsync("bomb.bin", expectCapped(done));
+    });
+
+    it("extractAllToAsync rejects an entry that inflates past its declared size", (done) => {
+        const target = pth.join(os.tmpdir(), "adm-zip-ghsa-c6fg-" + process.pid);
+        bomb(1).extractAllToAsync(target, true, false, (err) => {
+            try {
+                expect(err, "extractAllToAsync must enforce the declared size").to.be.an("error");
+                expect(err.message).to.match(/exceeds the declared uncompressed size/);
+                expect(fs.existsSync(pth.join(target, "bomb.bin"))).to.equal(false);
+                done();
+            } catch (e) {
+                done(e);
+            } finally {
+                rimraf.sync(target);
+            }
+        });
+    });
+
+    it("getData rejects a bomb that declares an uncompressed size of 0", function () {
+        // zlib only honours maxOutputLength from Node 15; older runtimes have no sync cap at all
+        if (nodeMajor < 15) this.skip();
+        expect(() => bomb(0).getEntries()[0].getData()).to.throw();
+    });
+
+    it("still reads an entry whose output exactly matches its declared size", (done) => {
+        new Zip(archive).getEntries()[0].getDataAsync((data, err) => {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.length).to.equal(REAL_SIZE);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+
+    it("still reads a genuinely empty DEFLATED entry declaring size 0", (done) => {
+        // crc32 of an empty buffer is 0, which is what craftBomb writes
+        const zip = new Zip(craftBomb(0, 8 /* DEFLATED */, zlib.deflateRawSync(Buffer.alloc(0))));
+        expect(zip.getEntries()[0].getData().length).to.equal(0);
+        zip.getEntries()[0].getDataAsync((data, err) => {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.length).to.equal(0);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+});
